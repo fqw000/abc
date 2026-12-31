@@ -809,7 +809,7 @@
         </section>
       </div>
     </div>
-    <div class="foot" data-page-node-id="WyiqwVSDgntoePiWxJnj2y">回声跟读 EchoLoop · 单文件离线工作台 · 解码、变速、识别与录音均在本机完成，无需登录、数据自管 · RubberBand 变速不变调 · 波形引擎 v7 · TinyASR 中英文识别 + 词级区间整段同步 v17（2026-12-30 · 更名与文案梳理）</div>
+    <div class="foot" data-page-node-id="WyiqwVSDgntoePiWxJnj2y">回声跟读 EchoLoop · 单文件离线工作台 · 解码、变速、识别与录音均在本机完成，无需登录、数据自管 · RubberBand 变速不变调 · 波形引擎 v7 · TinyASR 中英文识别 + 词级区间整段同步 v17.1（2026-12-30 · 手机端多路径解码回退）</div>
   </div>
 </div>
 
@@ -858,6 +858,8 @@
     </p>
     <h4 data-page-node-id="eWlwDg61mKyP2rGPcxvM6F">关于录音与声音</h4>
     <p data-page-node-id="xdMG4KvlsCnQnJKYD0453f">浏览器仅在 <b data-page-node-id="TSHjEdFVnFmJ4F8X77fY0u">HTTPS 或 localhost</b> 环境允许麦克风访问；若直接以 <code data-page-node-id="uBJm8MpnJYJxqKzVZS9pNb">file://</code> 打开，录音按钮会提示权限限制，其它功能均可正常用。Safari / iOS 首次播放若被自动播放策略拦截，点页面「启用声音」即可解锁。</p>
+    <h4>手机端导入提示「Decoding failed」</h4>
+    <p>这是 iOS Safari / WebKit 的音频解码限制，并非文件损坏。本页已内置多路径解码（多 AudioContext、callback 兼容、M4A 容器 brand 修补、MP3 前置 ID3 跳过）；若仍失败，多为该编码不被手机浏览器支持，例如微信语音（SILK / AMR）、OGG、ALAC 无损 M4A 等。用任意转码工具转成<b>标准 MP3（44.1 kHz、CBR）</b>后重新导入即可；失败时浏览器控制台会打印文件名、真实文件头与是否可播放，便于定位。</p>
   </div>
 </div>
 <div class="toast" id="toast" data-page-node-id="bAq8NJxc8NmpKLxvTFPv4F"></div>
@@ -4841,12 +4843,104 @@ async function handleFiles(files){
   }catch(e){ console.error('文件导入失败',e); toast('文件导入失败：'+e.message); }
   finally{ loading(false); }
 }
+/* ---------------- 音频解码（多路径回退，兼容 iOS Safari / WebKit 的 EncodingError: Decoding failed） ----------------
+   手机端常见问题：M4A/AAC 容器的 ftyp brand 非 "mp4" 开头时 WebKit 拒绝解码；MP3 前置大段 ID3/封面、
+   部分 iOS 版本仅 callback 形式可靠；以及扩展名与真实编码不符（如微信语音 SILK/AMR 改名 .m4a/.mp3）。 */
+function decodeWithCtx(c, ab){
+  return new Promise((resolve,reject)=>{
+    let done=false;
+    const ok=b=>{ if(!done){ done=true; resolve(b); } };
+    const bad=e=>{ if(!done){ done=true; reject(e||new Error('Decoding failed')); } };
+    try{
+      const r=c.decodeAudioData(ab, ok, bad);
+      if(r && typeof r.then==='function') r.then(ok,bad);
+    }catch(e){ bad(e); }
+  });
+}
+function freshAudioContext(){
+  const AC=window.AudioContext||window.webkitAudioContext;
+  const c=new AC();
+  try{ c.resume().catch(()=>{}); }catch(e){}
+  return c;
+}
+// WebKit 仅对 ftyp major/compatible brand 以 "mp4" 开头的 ISO-BMFF 走 AVFoundation 解码；
+// 把 "M4A "/"isom"/"iso2" 等补成 "mp42" 可绕过该限制（只在解码失败兜底时使用）
+function m4aBrandFix(ab){
+  const u=new Uint8Array(ab);
+  if(u.length<16) return null;
+  if(String.fromCharCode(...u.subarray(4,8))!=='ftyp') return null;
+  const boxSize=(u[0]<<24)|(u[1]<<16)|(u[2]<<8)|u[3];
+  if(boxSize<16 || boxSize>u.length) return null;
+  const major=String.fromCharCode(...u.subarray(8,12));
+  if(/^mp4/i.test(major)) return null;
+  const out=u.slice();
+  out[8]=0x6d; out[9]=0x70; out[10]=0x34; out[11]=0x32;
+  return out.buffer;
+}
+// 跳过 MP3 前置 ID3 / 垃圾数据，定位首个 MPEG 音频帧同步字
+function mp3SyncFix(ab){
+  const u=new Uint8Array(ab);
+  if(u.length<64) return null;
+  for(let i=0;i<Math.min(u.length-4, 65536);i++){
+    if(u[i]===0xff && (u[i+1]&0xe0)===0xe0 && (u[i+1]&0x06)!==0 && (u[i+2]&0xf0)!==0xf0){
+      return i>0 ? u.slice(i).buffer : null;
+    }
+  }
+  return null;
+}
+function fileMagic(ab){
+  const u=new Uint8Array(ab,0,Math.min(16,ab.length));
+  const printable=String.fromCharCode(...u).replace(/[^\x20-\x7e]/g,'.');
+  return printable;
+}
+function probePlayable(blob){
+  return new Promise(res=>{
+    const url=URL.createObjectURL(blob), el=new Audio();
+    let done=false;
+    const fin=ok=>{ if(done) return; done=true; URL.revokeObjectURL(url); res(ok); };
+    el.preload='metadata';
+    el.onloadedmetadata=()=>fin(true);
+    el.onerror=()=>fin(false);
+    setTimeout(()=>fin(false),4000);
+    try{ el.src=url; }catch(e){ fin(false); }
+  });
+}
+async function decodeAudioBlob(blob){
+  const fresh=()=>blob.arrayBuffer(); // 每次用全新 ArrayBuffer：decodeAudioData 会 detach 传入的 buffer
+  const raw=await fresh();
+  if(!raw || raw.byteLength<16) throw new Error('文件内容为空或过小');
+  const attempts=[
+    async()=>decodeWithCtx(await ensureAudio(), await fresh()),
+    async()=>{ const c=freshAudioContext(); try{ return await decodeWithCtx(c, await fresh()); } finally{ try{c.close();}catch(e){} } }
+  ];
+  const fixedM4a=m4aBrandFix(raw);
+  if(fixedM4a){
+    attempts.push(async()=>decodeWithCtx(await ensureAudio(), fixedM4a.slice(0)));
+    attempts.push(async()=>{ const c=freshAudioContext(); try{ return await decodeWithCtx(c, fixedM4a.slice(0)); } finally{ try{c.close();}catch(e){} } });
+  }
+  const fixedMp3=mp3SyncFix(raw);
+  if(fixedMp3){
+    attempts.push(async()=>decodeWithCtx(await ensureAudio(), fixedMp3.slice(0)));
+    attempts.push(async()=>{ const c=freshAudioContext(); try{ return await decodeWithCtx(c, fixedMp3.slice(0)); } finally{ try{c.close();}catch(e){} } });
+  }
+  let lastErr;
+  for(const fn of attempts){
+    try{ return await fn(); }catch(e){ lastErr=e; }
+  }
+  // 全部失败：探测 <audio> 能否播放，给出可操作的诊断（区分「浏览器能播放但不能解码波形」与「编码不受支持」）
+  const playable=await probePlayable(blob);
+  const magic=fileMagic(raw);
+  console.warn('[回声跟读] 音频解码失败诊断',{name:blob.name,type:blob.type,size:blob.size,magic,playable,error:lastErr});
+  const err=new Error((playable
+    ? '浏览器能播放但无法解码为波形（iOS Safari 对该编码限制），建议转成 MP3 后重试'
+    : '此编码不被当前浏览器支持，请转成 MP3 后重试')+' · '+magic.trim());
+  err.diagnostic={name:blob.name,type:blob.type,size:blob.size,magic,playable,cause:lastErr};
+  throw err;
+}
 async function decodeAndActivate(blob, name, size, id){
   loading(true,'正在解码音频…');
   try{
-    // 用已确认活跃的 AudioContext 解码，避免旧上下文挂起导致解码后播放无声
-    const c=await ensureAudio();
-    const buf=await c.decodeAudioData(await blob.arrayBuffer());
+    const buf=await decodeAudioBlob(blob);
     stopSource(); S.playing=false; S.playhead=0;
     S.file={name, size, arrayBuffer:()=>blob.arrayBuffer()}; S.buffer=buf; S.sr=buf.sampleRate; S.plId=id;
     S.stretchCache.clear(); S.recordings={}; S.alignOffset=0; S.favActive=-1;
@@ -4868,7 +4962,13 @@ async function decodeAndActivate(blob, name, size, id){
     $('fileLabel').textContent=name+' · '+fmtShort(buf.duration)+' · '+buf.sampleRate+' Hz';
     S.speedResetBase=S.speed;
     renderAll(); saveState();
-  }catch(e){ console.error(e); toast('无法解码该音频：'+e.message); }
+  }catch(e){
+    console.error('[回声跟读] 无法解码该音频',name,e);
+    const hint=e?.diagnostic?.playable
+      ? '可播放但无法生成波形，请转为标准 MP3（44.1kHz）后重试'
+      : '请确认是标准 MP3 / M4A(AAC) / WAV；若是微信语音等 SILK/AMR，请先转为 MP3';
+    toast('无法解码「'+name+'」：'+hint);
+  }
   loading(false);
 }
 async function loadScriptFile(file){
